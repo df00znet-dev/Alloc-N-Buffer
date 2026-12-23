@@ -1,0 +1,172 @@
+# Alloc-N-Buffer
+
+A C library providing two buffer types:
+- `ANB_Slab` — a slab allocator that doubles as a buffer queue with item tracking.
+- `ANB_Blob` — a simple contiguous byte buffer with position tracking.
+
+## What it does
+
+`ANB_Slab` is a growable, contiguous byte buffer with internal tracking of each push as indexed offsets to the item data.
+It supports pushing arbitrary byte arrays, and iterating/deleting them. The internal buffer grows as needed,
+and when all items are deleted, it resets to offset 0 for reuse.
+
+All data is stored with `max_align_t` alignment padding, so structs can be pushed and read back without alignment concerns.
+You can also store structs as headers next to variable-length binary data within a single item.
+
+
+## Quick start
+
+```c
+#include "slab.h"
+
+ANB_Slab_t *q = ANB_slab_create(1024);
+
+// Optional: compact sooner than the 64 KiB default GC threshold
+ANB_slab_set_gc_threshold_bytes(q, 16 * 1024);
+
+// Push some items
+ANB_slab_push_item(q, (const uint8_t *)"hello", 6);
+ANB_slab_push_item(q, (const uint8_t *)"world", 6);
+
+// Iterate items
+ANB_SlabIter_t iter = {0};
+size_t item_size;
+uint8_t *data;
+while ((data = ANB_slab_peek_item_iter(q, &iter, &item_size)) != NULL) {
+    printf("%.*s\n", (int)item_size, data);
+}
+
+// Pop first non-deleted item
+ANB_slab_pop_item(q, NULL);
+
+// Or pop via iterator
+ANB_SlabIter_t iter2 = {0};
+ANB_slab_peek_item_iter(q, &iter2, &item_size);  // advance to first item
+ANB_slab_pop_item(q, &iter2);                     // delete it
+
+ANB_slab_destroy(q);
+```
+
+## Building
+
+```sh
+cmake -B build
+cmake --build build
+```
+
+With tests:
+```sh
+cmake -B build -DBUILD_TESTS=ON
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+With fuzzing (requires clang):
+```sh
+cmake -B build -DBUILD_FUZZ=ON
+cmake --build build --target fuzz_slab
+./build/fuzz_slab -max_total_time=60
+```
+
+## Alignment and size tracking
+
+Every push pads the data up to the next `max_align_t` boundary (typically 16 bytes on 64-bit systems). This means the buffer may store **more bytes than you pushed** internally. However, the original `data_len` is preserved and returned by the iterator:
+
+- `peek_item_iter` writes the original `data_len` to `*out_size`
+- `size()` returns total bytes written (includes alignment padding and deleted items)
+
+For example, pushing a 7-byte `uint8_t[]` consumes 16 bytes in the buffer, but `peek_item_iter` will report `out_size = 7`.
+
+```c
+uint8_t blob[7] = { ... };
+ANB_slab_push_item(q, blob, 7);
+
+ANB_SlabIter_t iter = {0};
+size_t sz;
+uint8_t *data = ANB_slab_peek_item_iter(q, &iter, &sz);  // sz == 7, data is 16-byte aligned
+```
+
+As bytes are aligned, you may directly cast the returned pointer to a struct type if you know the layout, or use it as a header for variable-length data.
+
+## Key behaviors
+
+- Buffer and item index grow automatically (doubling strategy).
+- When all items are deleted, internal positions reset to offset 0, reusing the buffer without reallocation.
+- Items are deleted by marking them in per-item metadata; the iterator skips deleted items automatically.
+- Deleted items are reclaimed by defragmentation once aligned deleted bytes exceed a configurable GC threshold (default 64 KiB, adjustable with `ANB_slab_set_gc_threshold_bytes`). The setter itself does not compact; the next successful pop does.
+- Popping while iterating is safe. Pushing while iterating is undefined behavior (realloc may invalidate pointers).
+- Allocation failures abort via `abort()`.
+
+---
+
+## ANB_Blob — Simple contiguous byte buffer
+
+`ANB_Blob` is a raw byte buffer with an internal write position. Unlike `ANB_Slab`, it has no item tracking, alignment padding, or queue semantics. Think of it as a managed `uint8_t*` that you can either control directly or use as a byte buffer with push/position tracking.
+
+### Quick start
+
+```c
+#include "blob.h"
+
+ANB_Blob_t *b = ANB_blob_create(1024);
+
+// Push bytes (auto-tracks position, auto-grows if needed)
+ANB_blob_push(b, (const uint8_t *)"hello", 6);
+ANB_blob_push(b, (const uint8_t *)"world", 6);
+
+printf("bytes written: %zu\n", ANB_blob_data_len(b));  // 12
+
+// Read the data
+uint8_t *data = ANB_blob_data(b);
+printf("%.*s\n", (int)ANB_blob_data_len(b), data);
+
+// Reset position to 0 (data remains in buffer)
+ANB_blob_reset(b);
+printf("after reset: %zu\n", ANB_blob_data_len(b));  // 0
+
+// Or clear everything (zeros buffer and resets position)
+ANB_blob_clear(b);
+
+// You can also write directly into the buffer
+data = ANB_blob_data(b);
+memcpy(data, "manual write", 13);
+
+// Grow by adding bytes
+ANB_blob_alloc(b, 512);   // capacity is now 1536
+
+// Or double the capacity
+ANB_blob_alloc(b, 0);     // capacity is now 3072
+
+// Set exact capacity (shrink or grow)
+ANB_blob_realloc(b, 2048);
+
+printf("capacity: %zu\n", ANB_blob_capacity(b));
+
+ANB_blob_destroy(b);
+```
+
+### API
+
+| Function | Purpose |
+|---|---|
+| `ANB_blob_create(size)` | Allocate blob with initial capacity (aborts on failure) |
+| `ANB_blob_destroy(b)` | Free memory (NULL-safe) |
+| `ANB_blob_data(b)` | Return `uint8_t*` to internal buffer |
+| `ANB_blob_capacity(b)` | Return total allocated bytes |
+| `ANB_blob_data_len(b)` | Return current write position (bytes pushed) |
+| `ANB_blob_push(b, bytes, len)` | Append bytes at write position, auto-grows (doubling) if needed |
+| `ANB_blob_alloc(b, bytes)` | Grow buffer; `bytes == 0` doubles capacity |
+| `ANB_blob_realloc(b, size)` | Set exact capacity (shrink or grow) |
+| `ANB_blob_clear(b)` | `memset` entire buffer to 0, reset write position to 0 |
+| `ANB_blob_reset(b)` | Reset write position to 0 without clearing buffer contents |
+
+### Key behaviors
+
+- **Position tracking** — internal counter tracks bytes written via `ANB_blob_push`. `ANB_blob_data_len` returns this position.
+- **`ANB_blob_push(b, bytes, len)`** appends bytes at the current position and increments it. Auto-grows (doubling) if needed.
+- **`ANB_blob_reset(b)`** sets position to 0 without clearing buffer contents. Subsequent pushes overwrite existing data.
+- **`ANB_blob_clear(b)`** zeros the entire buffer and resets position to 0.
+- **`ANB_blob_alloc(b, bytes)`** adds `bytes` to current capacity. Passing `0` doubles.
+- **`ANB_blob_realloc(b, size)`** sets capacity to exactly `size`, reallocating the buffer. Shrinking may lose data beyond the new size.
+- **Data pointers are invalidated** by `ANB_blob_push` (if it grows), `ANB_blob_alloc`, and `ANB_blob_realloc` (realloc may move the buffer).
+- **Allocation failures** abort via `abort()`.
